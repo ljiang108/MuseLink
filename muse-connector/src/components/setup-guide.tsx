@@ -13,7 +13,7 @@ import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { extractTailscaleAuthUrl, needsTailscaleAclHelp, providerToolAvailable, publicAddress, readSetupVerification, saveSetupVerification, setupRootTarget, type SetupVerification } from "@/lib/setup-progress";
-import { accessPolicyKey, agentCredentialIssue, agentTrial, connectorBrief, hasFileGrant, tokenCapabilities } from "@/lib/agent-setup";
+import { accessPolicyKey, agentCredentialIssue, agentTrial, connectorBrief, defaultTokenScopes, hasFileGrant, tokenCapabilities, tokenTaskPermissions } from "@/lib/agent-setup";
 import { providerLabels, type BridgeModel, type IssuedAgentToken, type Snapshot } from "@/lib/use-bridge";
 import type { DeviceNameModel } from "@/lib/use-device-name";
 import { cn } from "@/lib/utils";
@@ -28,6 +28,7 @@ type GuideProps = {
   page: string;
   expanded: boolean;
   suspended: boolean;
+  hideCollapsedTrigger?: boolean;
   activation: number;
   onExpand: () => void;
   onCollapse: () => void;
@@ -40,7 +41,7 @@ type GuideProps = {
 };
 
 export default function SetupGuide({
-  snapshot, bridge, deviceName, storageKey, page, expanded, suspended, activation, onExpand, onCollapse, onDismiss,
+  snapshot, bridge, deviceName, storageKey, page, expanded, suspended, hideCollapsedTrigger = false, activation, onExpand, onCollapse, onDismiss,
   onNavigate, onHeightChange, onProgressChange, confirm, onTestPublicConnection,
 }: GuideProps) {
   const { language, t, diagnostic } = useLanguage();
@@ -114,7 +115,7 @@ export default function SetupGuide({
       address,
       trial.instruction,
       deviceName.saved,
-      primaryToken ? tokenCapabilities(primaryToken) : snapshot.exec_available,
+      primaryToken ? tokenCapabilities(primaryToken, Boolean(snapshot.agent_tasks?.enabled)) : snapshot.exec_available,
       primaryToken?.note ?? "",
       kind === "tailscale_serve",
       snapshot.platform,
@@ -245,15 +246,7 @@ export default function SetupGuide({
   };
   const issueToken = () => {
     const issue = agentCredentialIssue(t);
-    const defaultScopes = {
-      search: !!policy && policy.search !== "off",
-      read: !!policy && policy.read !== "off",
-      write: !!policy && policy.write !== "off",
-      exec: snapshot.exec_enabled,
-    };
-    const scopes = defaultScopes.search || defaultScopes.read || defaultScopes.write || defaultScopes.exec
-      ? defaultScopes
-      : { search: true, read: true, write: false, exec: false };
+    const scopes = defaultTokenScopes(snapshot);
     confirm({
       title: issue.title,
       description: issue.description,
@@ -262,7 +255,15 @@ export default function SetupGuide({
         const result = await bridge.run<IssuedAgentToken>(
           issue.busy,
           "create_agent_token",
-          { draft: { note: firstTokenNote.trim(), scopes, roots: null } },
+          {
+            draft: {
+              note: firstTokenNote.trim(),
+              scopes,
+              agent_task_inbox_mode: "strict_approval",
+              ...tokenTaskPermissions(scopes),
+              roots: null,
+            },
+          },
           issue.done,
         );
         if (result.ok) {
@@ -574,7 +575,7 @@ export default function SetupGuide({
     action = <Button size="sm" disabled={busy || !address} onClick={() => next(true)}>{trial.confirm}</Button>;
   }
 
-  if (!expanded && finished) return null;
+  if (!expanded && (finished || hideCollapsedTrigger)) return null;
 
   return <aside ref={container} className={cn("setup-guide", expanded && "setup-guide-expanded")} aria-label={t("首次配置指引")} hidden={suspended}>
     {expanded ? <Card id="muse-setup-guide" className="setup-guide-panel gap-0 overflow-hidden py-0 max-[600px]:py-0">

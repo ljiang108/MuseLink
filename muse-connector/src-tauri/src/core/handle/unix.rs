@@ -482,7 +482,7 @@ pub(crate) fn unlink_at(directory: &File, name: &OsStr) -> Result<(), Error> {
 }
 
 pub(crate) fn write(target: &Resolved, bytes: &[u8]) -> Result<(), Error> {
-    write_with(target, |temp| temp.write_all(bytes))
+    super::write_with(target, |temp| temp.write_all(bytes))
 }
 
 pub(crate) fn private_temp(directory: &File) -> Result<(String, File), Error> {
@@ -516,7 +516,9 @@ pub(crate) fn private_temp(directory: &File) -> Result<(String, File), Error> {
             }
             let file = owned_file(fd);
             if let Err(error) = fchmod(&file, 0o600) {
-                let _ = unlink_at(directory, OsStr::new(&temp_name));
+                if matches_temp(directory, &file, OsStr::new(&temp_name)) {
+                    let _ = unlink_at(directory, OsStr::new(&temp_name));
+                }
                 return Some(Err(error));
             }
             Some(Ok((temp_name, file)))
@@ -524,10 +526,67 @@ pub(crate) fn private_temp(directory: &File) -> Result<(String, File), Error> {
         .ok_or(Error::Changed)?
 }
 
-pub(crate) fn write_with(
-    target: &Resolved,
-    write_body: impl FnOnce(&mut File) -> std::io::Result<()>,
+#[cfg(target_os = "macos")]
+fn sync_webdav_temp(file: &File, error: io::Error) -> io::Result<()> {
+    // macOS WebDAV rejects F_FULLFSYNC with ENOTTY. Only retry an unsupported
+    // flush on a confirmed network mount, using the same open file throughout.
+    if error.raw_os_error() != Some(libc::ENOTTY) {
+        return Err(error);
+    }
+    let fd = file.as_raw_fd();
+    let mut stat = unsafe { std::mem::zeroed::<libc::statfs>() };
+    if unsafe { libc::fstatfs(fd, &mut stat) } != 0
+        || crate::core::access::macos_mount_type(&stat) != "webdav"
+    {
+        return Err(error);
+    }
+    if unsafe { libc::fsync(fd) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+// WebDAV holds a write lock until the last close. Keep the verified parent
+// open and re-acquire the same object read-only before MOVE. A substituted
+// entry must never be committed or unlinked during error cleanup.
+#[cfg(target_os = "macos")]
+fn release_webdav_lock(
+    directory: &File,
+    name: &OsStr,
+    slot: &mut Option<File>,
 ) -> Result<(), Error> {
+    use std::os::fd::IntoRawFd;
+
+    let expected = fstat(slot.as_ref().ok_or(Error::Changed)?)?;
+    let fd = slot.take().ok_or(Error::Changed)?.into_raw_fd();
+    // SAFETY: into_raw_fd transfers sole ownership. Do not retry close.
+    let close_error = (unsafe { libc::close(fd) } != 0).then(last_error);
+    let file = open_at(directory, name, false).map_err(|_| Error::Changed)?;
+    let actual = fstat(&file)?;
+    if !is_reg(actual.st_mode)
+        || actual.st_dev != expected.st_dev
+        || actual.st_ino != expected.st_ino
+        || actual.st_size != expected.st_size
+    {
+        return Err(Error::Changed);
+    }
+    *slot = Some(file);
+    if let Some(error) = close_error {
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(crate) struct StagedWrite {
+    target: Resolved,
+    directory: File,
+    existing: Option<(File, libc::stat)>,
+    temp_name: OsString,
+    pub(super) temp: Option<File>,
+    committed: bool,
+}
+
+pub(crate) fn begin_staged_write(target: &Resolved) -> Result<StagedWrite, Error> {
     let path = relative(target)?;
     let name = path.file_name().ok_or(Error::IsDirectory)?;
     let parent_path = path.parent().ok_or(Error::Escape)?;
@@ -551,70 +610,163 @@ pub(crate) fn write_with(
     };
 
     let (temp_name, temp) = private_temp(&directory)?;
-    // Keep ownership of the original fd even if the writer replaces its &mut File.
-    // macOS exFAT can reassign file IDs on allocation, chmod, or rename, so compare
-    // each directory entry against the live handle at that step.
-    let matches_temp = |entry: &OsStr| {
-        let Ok(current) = fstat(&temp) else {
-            return false;
-        };
-        is_reg(current.st_mode)
-            && fstatat_name(&directory, entry).is_ok_and(|s| {
-                is_reg(s.st_mode) && s.st_dev == current.st_dev && s.st_ino == current.st_ino
-            })
+    Ok(StagedWrite {
+        target: super::staged_target(target),
+        directory,
+        existing,
+        temp_name: temp_name.into(),
+        temp: Some(temp),
+        committed: false,
+    })
+}
+
+// exFAT can reassign IDs on allocation, chmod or rename. Compare live handles.
+fn matches_temp(directory: &File, temp: &File, entry: &OsStr) -> bool {
+    let Ok(current) = fstat(temp) else {
+        return false;
     };
+    is_reg(current.st_mode)
+        && fstatat_name(directory, entry).is_ok_and(|s| {
+            is_reg(s.st_mode) && s.st_dev == current.st_dev && s.st_ino == current.st_ino
+        })
+}
 
-    let result = (|| {
-        write_body(&mut temp.try_clone()?)?;
-        temp.sync_all()?;
-        revalidate_directory(target, parent_path, &directory)?;
-
-        let final_mode = match (&existing, fstatat_name(&directory, name)) {
+impl StagedWrite {
+    fn check_destination(&self) -> Result<libc::mode_t, Error> {
+        let path = relative(&self.target)?;
+        let name = path.file_name().ok_or(Error::Changed)?;
+        revalidate_directory(
+            &self.target,
+            path.parent().ok_or(Error::Changed)?,
+            &self.directory,
+        )
+        .map_err(|_| Error::Changed)?;
+        match (&self.existing, fstatat_name(&self.directory, name)) {
             (Some((_, old)), Ok(current))
-                if old.st_dev == current.st_dev && old.st_ino == current.st_ino =>
+                if old.st_dev == current.st_dev
+                    && old.st_ino == current.st_ino
+                    && old.st_mode == current.st_mode =>
             {
-                old.st_mode & 0o0777
+                Ok(old.st_mode & 0o0777)
             }
-            (None, Err(Error::Missing)) => 0o666 & !current_umask(),
-            _ => return Err(Error::Changed),
-        };
-        if !matches_temp(OsStr::new(&temp_name)) {
-            return Err(Error::Changed);
+            (None, Err(Error::Missing)) => Ok(0o666 & !current_umask()),
+            _ => Err(Error::Changed),
         }
-        fchmod(&temp, final_mode)?;
-        if !matches_temp(OsStr::new(&temp_name)) {
-            return Err(Error::Changed);
-        }
-
-        let c_temp = cstring(OsStr::new(&temp_name))?;
-        let c_final = cstring(name)?;
-        if unsafe {
-            libc::renameat(
-                directory.as_raw_fd(),
-                c_temp.as_ptr(),
-                directory.as_raw_fd(),
-                c_final.as_ptr(),
-            )
-        } != 0
-        {
-            return Err(last_error());
-        }
-
-        if !matches_temp(name) {
-            return Err(Error::Changed);
-        }
-        revalidate_directory(target, parent_path, &directory)?;
-        Ok(())
-    })();
-
-    if result.is_err() && matches_temp(OsStr::new(&temp_name)) {
-        let _ = unlink_at(&directory, OsStr::new(&temp_name));
     }
-    result
+
+    pub(crate) fn commit(self) -> Result<(), Error> {
+        self.commit_inner(true)
+    }
+
+    pub(super) fn commit_inner(mut self, exclusive_create: bool) -> Result<(), Error> {
+        let path = relative(&self.target)?;
+        let name = path.file_name().ok_or(Error::Changed)?;
+        let directory = &self.directory;
+        let temp = self.temp.as_ref().ok_or(Error::Changed)?;
+        #[cfg(target_os = "macos")]
+        let webdav = match temp.sync_all() {
+            Ok(()) => false,
+            Err(error) => {
+                sync_webdav_temp(temp, error)?;
+                true
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        temp.sync_all()?;
+        let final_mode = self.check_destination()?;
+        if !matches_temp(directory, temp, &self.temp_name) {
+            return Err(Error::Changed);
+        }
+        fchmod(temp, final_mode)?;
+        #[cfg(target_os = "macos")]
+        if webdav {
+            release_webdav_lock(directory, &self.temp_name, &mut self.temp)?;
+        }
+        let temp = self.temp.as_ref().ok_or(Error::Changed)?;
+        self.check_destination()?;
+        if !matches_temp(directory, temp, &self.temp_name) {
+            return Err(Error::Changed);
+        }
+
+        let c_temp = cstring(&self.temp_name)?;
+        let c_final = cstring(name)?;
+        let fd = directory.as_raw_fd();
+        let from = c_temp.as_ptr();
+        let to = c_final.as_ptr();
+        // An absent raw target can appear in the final check/rename interval.
+        // Ask the kernel to reject collisions on filesystems that support
+        // exclusive rename flags, and fall back to verified renameat when a
+        // network/FUSE/WebDAV mount reports the flag as unsupported.
+        let result = if exclusive_create && self.existing.is_none() {
+            let exclusive_res = {
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    libc::renameat2(fd, from, fd, to, libc::RENAME_NOREPLACE)
+                }
+                #[cfg(target_os = "macos")]
+                unsafe {
+                    libc::renameatx_np(fd, from, fd, to, libc::RENAME_EXCL)
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                unsafe {
+                    libc::renameat(fd, from, fd, to)
+                }
+            };
+            if exclusive_res != 0
+                && io::Error::last_os_error()
+                    .raw_os_error()
+                    .is_some_and(|code| {
+                        code == libc::ENOSYS
+                            || code == libc::EINVAL
+                            || code == libc::ENOTSUP
+                            || code == libc::EOPNOTSUPP
+                    })
+            {
+                self.check_destination()?;
+                if !matches_temp(directory, temp, &self.temp_name) {
+                    return Err(Error::Changed);
+                }
+                unsafe { libc::renameat(fd, from, fd, to) }
+            } else {
+                exclusive_res
+            }
+        } else {
+            unsafe { libc::renameat(fd, from, fd, to) }
+        };
+        if result != 0 {
+            return Err(match last_error() {
+                Error::Exists => Error::Changed,
+                error => error,
+            });
+        }
+
+        self.committed = true;
+        if !matches_temp(directory, temp, name) {
+            return Err(Error::Changed);
+        }
+        revalidate_directory(
+            &self.target,
+            path.parent().ok_or(Error::Changed)?,
+            directory,
+        )
+        .map_err(|_| Error::Changed)
+    }
+}
+
+impl Drop for StagedWrite {
+    fn drop(&mut self) {
+        if !self.committed
+            && let Some(temp) = &self.temp
+            && matches_temp(&self.directory, temp, &self.temp_name)
+        {
+            let _ = unlink_at(&self.directory, &self.temp_name);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::write_with;
     use super::*;
     use std::ffi::CString;
     use std::io::Read;
@@ -648,6 +800,55 @@ mod tests {
 
     fn file_mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn webdav_sync_does_not_mask_local_or_unrelated_errors() {
+        let fixture = Fixture::new();
+        let file = File::create(fixture.0.join("local")).unwrap();
+        for code in [libc::ENOTTY, libc::EIO, libc::ENOSPC] {
+            let error = sync_webdav_temp(&file, io::Error::from_raw_os_error(code)).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(code));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn webdav_reopen_rejects_a_substituted_temp() {
+        let fixture = Fixture::new();
+        let dir = File::open(&fixture.0).unwrap();
+        let (name, temp) = private_temp(&dir).unwrap();
+        let mut slot = Some(temp);
+        let path = fixture.0.join(&name);
+        std::fs::rename(&path, fixture.0.join("moved")).unwrap();
+        File::create(&path).unwrap();
+        assert!(matches!(
+            release_webdav_lock(&dir, OsStr::new(&name), &mut slot),
+            Err(Error::Changed)
+        ));
+        assert!(slot.is_none());
+        assert!(path.exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires MUSE_CONNECTOR_WEBDAV_QA pointing to a writable test share"]
+    fn mounted_share_atomic_create_and_replace() {
+        let dir = std::env::var_os("MUSE_CONNECTOR_WEBDAV_QA").expect("missing test share");
+        let base = std::fs::canonicalize(dir).unwrap();
+        let mut stat = unsafe { std::mem::zeroed::<libc::statfs>() };
+        let mount = File::open(&base).unwrap();
+        assert_eq!(unsafe { libc::fstatfs(mount.as_raw_fd(), &mut stat) }, 0);
+        assert_eq!(crate::core::access::macos_mount_type(&stat), "webdav");
+        let dir = base.join(format!("muse-fixture-{}", crate::core::token::generate()));
+        std::fs::create_dir(&dir).unwrap();
+        let fixture = Fixture(dir);
+        let target = fixture.target("note.txt");
+        for bytes in [b"original".as_slice(), b"replaced"] {
+            write_with(&target, |file| file.write_all(bytes)).unwrap();
+            assert_eq!(std::fs::read(&target.path).unwrap(), bytes);
+        }
     }
 
     #[test]

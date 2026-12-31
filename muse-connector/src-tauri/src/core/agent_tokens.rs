@@ -26,12 +26,65 @@ const MAX_MUSE_NAME_CHARS: usize = 32;
 const IDENTITY_RATE_WINDOW: Duration = Duration::from_secs(60);
 const IDENTITY_RATE_LIMIT: u32 = 5;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTaskInboxMode {
+    #[default]
+    StrictApproval,
+    NotifyDirect,
+}
+
+/// 令牌级协作角色边界（Bots 四级授权思路的后端硬执行层）：
+/// - `AssistantOnly`：零写权项目助理，只读盯盘、对账与非否决 `advise`，不可写文件、执行命令、发 `comment` 转向或派单/审批/验收/取消；
+/// - `DispatchOnly`：受控协作者，可派单、答复澄清、换人与取消，但方案批准/打回与验收拍板强制归主人桌面端；
+/// - `FullCollab`：完整协作（兼容存量令牌默认行为）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTaskRole {
+    AssistantOnly,
+    DispatchOnly,
+    #[default]
+    FullCollab,
+}
+
+impl AgentTaskRole {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::FullCollab)
+    }
+
+    pub fn allows_dispatch(self) -> bool {
+        !matches!(self, Self::AssistantOnly)
+    }
+
+    pub fn allows_decisions(self) -> bool {
+        matches!(self, Self::FullCollab)
+    }
+
+    pub fn allows_requeue_or_answer(self) -> bool {
+        !matches!(self, Self::AssistantOnly)
+    }
+
+    pub fn allows_cancel(self) -> bool {
+        !matches!(self, Self::AssistantOnly)
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTokenScopes {
     pub search: bool,
     pub read: bool,
     pub write: bool,
     pub exec: bool,
+    #[serde(default = "default_true")]
+    pub agent_tasks: bool,
 }
 
 impl Default for AgentTokenScopes {
@@ -41,6 +94,7 @@ impl Default for AgentTokenScopes {
             read: true,
             write: true,
             exec: true,
+            agent_tasks: true,
         }
     }
 }
@@ -55,7 +109,7 @@ impl AgentTokenScopes {
     }
 
     pub fn any_enabled(self) -> bool {
-        self.search || self.read || self.write || self.exec
+        self.search || self.read || self.write || self.exec || self.agent_tasks
     }
 }
 
@@ -75,11 +129,19 @@ pub struct AgentTokenRecord {
     pub token_hint: String,
     pub enabled: bool,
     pub scopes: AgentTokenScopes,
+    #[serde(default)]
+    pub agent_task_inbox_mode: AgentTaskInboxMode,
+    #[serde(default, skip_serializing_if = "AgentTaskRole::is_default")]
+    pub agent_task_role: AgentTaskRole,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_task_approval: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roots: Option<BTreeSet<String>>,
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used_at: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub rotation_epoch: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,7 +157,7 @@ pub(crate) struct LoadedAgentToken {
     pub digest: [u8; 32],
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct AgentPrincipal {
     pub token_id: String,
     pub muse_name: Option<String>,
@@ -103,6 +165,10 @@ pub(crate) struct AgentPrincipal {
     pub note: String,
     pub token_hint: String,
     pub scopes: AgentTokenScopes,
+    #[allow(dead_code)]
+    pub agent_task_inbox_mode: AgentTaskInboxMode,
+    pub agent_task_role: AgentTaskRole,
+    pub require_task_approval: bool,
     pub roots: Option<BTreeSet<String>>,
 }
 
@@ -115,16 +181,29 @@ impl AgentPrincipal {
             note: record.note.clone(),
             token_hint: record.token_hint.clone(),
             scopes: record.scopes,
+            agent_task_inbox_mode: record.agent_task_inbox_mode,
+            agent_task_role: record.agent_task_role,
+            require_task_approval: record.require_task_approval,
             roots: record.roots.clone(),
         }
     }
 
     pub(crate) fn allows_operation(&self, op: Operation) -> bool {
+        if op == Operation::Write && self.agent_task_role == AgentTaskRole::AssistantOnly {
+            return false;
+        }
         self.scopes.permits(op)
     }
 
     pub(crate) fn allows_exec(&self) -> bool {
+        if self.agent_task_role == AgentTaskRole::AssistantOnly {
+            return false;
+        }
         self.scopes.exec
+    }
+
+    pub(crate) fn allows_agent_tasks(&self) -> bool {
+        self.scopes.agent_tasks
     }
 
     pub(crate) fn allows_root(&self, alias: &str) -> bool {
@@ -193,16 +272,28 @@ pub struct AgentTokenDraft {
     #[serde(default)]
     pub scopes: AgentTokenScopes,
     #[serde(default)]
+    pub agent_task_inbox_mode: AgentTaskInboxMode,
+    #[serde(default)]
+    pub agent_task_role: AgentTaskRole,
+    #[serde(default)]
+    pub require_task_approval: bool,
+    #[serde(default)]
     pub roots: Option<BTreeSet<String>>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentTokenUpdate {
     #[serde(default)]
     pub note: String,
     pub enabled: bool,
     pub scopes: AgentTokenScopes,
+    #[serde(default)]
+    pub agent_task_inbox_mode: AgentTaskInboxMode,
+    #[serde(default)]
+    pub agent_task_role: AgentTaskRole,
+    #[serde(default)]
+    pub require_task_approval: bool,
     #[serde(default)]
     pub roots: Option<BTreeSet<String>>,
 }
@@ -218,6 +309,9 @@ pub struct AgentTokenView {
     pub token_hint: String,
     pub enabled: bool,
     pub scopes: AgentTokenScopes,
+    pub agent_task_inbox_mode: AgentTaskInboxMode,
+    pub agent_task_role: AgentTaskRole,
+    pub require_task_approval: bool,
     pub roots: Option<Vec<String>>,
     pub created_at: String,
     pub last_used_at: Option<String>,
@@ -225,6 +319,7 @@ pub struct AgentTokenView {
     pub effective_read: bool,
     pub effective_write: bool,
     pub effective_exec: bool,
+    pub effective_agent_tasks: bool,
     pub effective_roots: Vec<String>,
     pub has_effective_grant: bool,
     pub has_pending_secret: bool,
@@ -572,9 +667,13 @@ pub(crate) fn migrate_legacy_record(legacy_secret: &str) -> LoadedAgentToken {
             token_hint: token_hint(legacy_secret),
             enabled: true,
             scopes: AgentTokenScopes::default(),
+            agent_task_inbox_mode: AgentTaskInboxMode::default(),
+            agent_task_role: AgentTaskRole::default(),
+            require_task_approval: false,
             roots: None,
             created_at: now_iso(),
             last_used_at: None,
+            rotation_epoch: 0,
         },
         digest,
     }
@@ -597,9 +696,13 @@ mod tests {
             token_hint: token_hint(secret),
             enabled: true,
             scopes: AgentTokenScopes::default(),
+            agent_task_inbox_mode: AgentTaskInboxMode::default(),
+            agent_task_role: AgentTaskRole::default(),
+            require_task_approval: false,
             roots: None,
             created_at: now_iso(),
             last_used_at: None,
+            rotation_epoch: 0,
         }
     }
 
